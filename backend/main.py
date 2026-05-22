@@ -1,36 +1,64 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from api import assets, changes, findings, health, report, scans, sse, targets
 from config import settings
-from db.models import Base
-from db.session import engine
+from db.session import check_database, close_db, init_db
+from recon.capabilities import build_registry, registry
+from utils.logging import configure_logging
 
-log = structlog.get_logger()
 
-app = FastAPI(title="ReconAI", version="3.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_logging(settings.log_level, settings.debug)
+    log = structlog.get_logger()
+    capabilities = build_registry(settings)
+    db_reachable, db_reason = await check_database()
+    schema_ready = False
+    schema_reason = "database unavailable"
+    if db_reachable:
+        schema_ready, schema_reason = await init_db()
+
+    required_missing = capabilities.required_missing()
+    startup_status = {
+        "status": "healthy" if db_reachable and schema_ready and not required_missing else "degraded",
+        "database": {"available": db_reachable, "reason": db_reason},
+        "schema": {"available": schema_ready, "reason": schema_reason},
+        "required_missing": [capability.name for capability in required_missing],
+    }
+    app.state.startup_status = startup_status
+    log.info("startup_validation_complete", **startup_status)
+    try:
+        yield
+    finally:
+        await close_db()
+        log.info("shutdown_complete")
+
+
+app = FastAPI(title=settings.app_name, version="3.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-@app.on_event("startup")
-async def startup() -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    log.info("api_started")
+@app.get("/api/v1/health")
+async def health() -> dict[str, Any]:
+    startup_status = getattr(app.state, "startup_status", None)
+    return {
+        "status": startup_status["status"] if startup_status else "starting",
+        "startup": startup_status or {},
+        "capabilities": registry.summary(),
+    }
 
 
-app.include_router(health.router)
-app.include_router(targets.router)
-app.include_router(scans.router)
-app.include_router(assets.router)
-app.include_router(findings.router)
-app.include_router(changes.router)
-app.include_router(report.router)
-app.include_router(sse.router)
+@app.get("/")
+async def root() -> dict[str, str]:
+    return {"service": settings.app_name, "status": "ok"}
