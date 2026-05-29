@@ -6,11 +6,16 @@ from pathlib import Path
 
 import structlog
 
-from recon.normalizer import extract_candidate_values, parse_jsonl_lines
+from recon.normalizer import (
+    deduplicate_subdomains,
+    extract_candidate_values,
+    parse_jsonl_lines,
+)
 
 log = structlog.get_logger()
 
 PROVIDER_CONFIG_PATH = Path.home() / ".config" / "subfinder" / "provider-config.yaml"
+SUBFINDER_TIMEOUT_S = 285
 
 
 def _artifact_file(artifacts_dir: str, domain: str) -> Path:
@@ -88,11 +93,11 @@ def write_provider_config() -> int:
 
 async def run_subfinder(domain: str, artifacts_dir: str) -> list[str]:
     """
-    Run subfinder with JSONL output and return raw hostname candidates.
+    Run subfinder with JSONL output and return normalized subdomain assets.
 
-    The caller owns timeout isolation. This executor still preserves stdout as a
-    raw artifact and returns partial parse results even when subfinder exits
-    non-zero after producing data.
+    Failures are isolated to this source. Any stdout or output file content that
+    exists is preserved and parsed, including partial data from non-zero exits or
+    timeouts.
     """
     output_file = _artifact_file(artifacts_dir, domain)
     cmd = [
@@ -111,12 +116,52 @@ async def run_subfinder(domain: str, artifacts_dir: str) -> list[str]:
     ]
 
     log.info("subfinder_started", domain=domain)
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
+    stdout = b""
+    stderr = b""
+    returncode: int | None = None
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        log.warning("subfinder_unavailable", domain=domain, binary="subfinder")
+        _write_artifact(output_file, "")
+        return []
+    except OSError as exc:
+        log.warning(
+            "subfinder_launch_failed",
+            domain=domain,
+            error=str(exc),
+            error_type=type(exc).__name__,
+        )
+        _write_artifact(output_file, "")
+        return []
+
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=SUBFINDER_TIMEOUT_S,
+        )
+        returncode = proc.returncode
+    except asyncio.TimeoutError:
+        proc.kill()
+        stdout, stderr = await proc.communicate()
+        returncode = proc.returncode
+        log.warning(
+            "subfinder_timeout",
+            domain=domain,
+            timeout_s=SUBFINDER_TIMEOUT_S,
+            returncode=returncode,
+        )
+    except asyncio.CancelledError:
+        proc.kill()
+        stdout, stderr = await proc.communicate()
+        _write_artifact(output_file, stdout.decode(errors="replace"))
+        log.warning("subfinder_cancelled", domain=domain, returncode=proc.returncode)
+        raise
 
     raw = ""
     try:
@@ -132,22 +177,31 @@ async def run_subfinder(domain: str, artifacts_dir: str) -> list[str]:
         log.debug(
             "subfinder_stderr",
             domain=domain,
-            returncode=proc.returncode,
+            returncode=returncode,
             stderr=stderr.decode(errors="replace")[:1000],
         )
 
-    if proc.returncode not in (0, None):
-        log.warning("subfinder_nonzero_exit", domain=domain, returncode=proc.returncode)
+    if returncode not in (0, None):
+        log.warning("subfinder_nonzero_exit", domain=domain, returncode=returncode)
 
-    subdomains: list[str] = []
+    candidates: list[str] = []
     for record in parse_jsonl_lines(raw, source="subfinder"):
-        subdomains.extend(extract_candidate_values(record))
+        candidates.extend(extract_candidate_values(record))
 
-    if not subdomains:
-        subdomains = [
+    if not candidates:
+        candidates = [
             line.strip()
             for line in raw.splitlines()
             if line.strip() and not line.startswith("{")
         ]
 
+    subdomains = deduplicate_subdomains(candidates, [domain])
+    log.info(
+        "subfinder_complete",
+        domain=domain,
+        candidates=len(candidates),
+        normalized=len(subdomains),
+        artifact=str(output_file),
+        returncode=returncode,
+    )
     return subdomains

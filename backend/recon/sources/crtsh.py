@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import structlog
 
+from recon.normalizer import deduplicate_subdomains
+
 log = structlog.get_logger()
 
 CRTSH_URL = "https://crt.sh/?q=%.{domain}&output=json"
+CRTSH_TIMEOUT_S = 20
 
 
 def _artifact_file(artifacts_dir: str, domain: str) -> Path:
@@ -40,48 +44,79 @@ def _fetch_crtsh(domain: str, timeout: int) -> str:
         return response.read().decode("utf-8", errors="replace")
 
 
-async def run_crtsh(domain: str, artifacts_dir: str) -> list[str]:
-    """
-    Query crt.sh Certificate Transparency logs.
-
-    Uses the stdlib HTTP client in a worker thread to avoid adding dependencies
-    in this phase. The caller handles outer timeout isolation.
-    """
-    output_file = _artifact_file(artifacts_dir, domain)
-    log.info("crtsh_started", domain=domain)
-    try:
-        raw = await asyncio.to_thread(_fetch_crtsh, domain, 25)
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
-        log.warning(
-            "crtsh_failed",
-            domain=domain,
-            error=str(exc),
-            error_type=type(exc).__name__,
-        )
-        return []
-
-    _write_artifact(output_file, raw)
-
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        log.warning("crtsh_json_invalid", domain=domain, error=str(exc))
-        return []
-
+def _extract_from_records(data: object) -> list[str]:
     if not isinstance(data, list):
-        log.warning("crtsh_json_unexpected", domain=domain, data_type=type(data).__name__)
         return []
 
-    subdomains: set[str] = set()
+    candidates: list[str] = []
     for entry in data:
         if not isinstance(entry, dict):
             continue
         name_value = entry.get("name_value")
         if not isinstance(name_value, str):
             continue
-        for name in name_value.splitlines():
-            cleaned = name.strip().lstrip("*.").rstrip(".").lower()
-            if cleaned:
-                subdomains.add(cleaned)
+        candidates.extend(name.strip() for name in name_value.splitlines())
+    return candidates
 
-    return sorted(subdomains)
+
+def _extract_from_raw(raw: str, domain: str) -> list[str]:
+    escaped = re.escape(domain.strip().lower().lstrip("*.").rstrip("."))
+    pattern = re.compile(
+        rf"(?:\*\.)?([a-z0-9](?:[a-z0-9.-]{{0,251}}[a-z0-9])?\.{escaped})",
+        re.IGNORECASE,
+    )
+    return [match.group(1) for match in pattern.finditer(raw)]
+
+
+async def run_crtsh(domain: str, artifacts_dir: str) -> list[str]:
+    """
+    Query crt.sh Certificate Transparency logs and return normalized assets.
+
+    Uses the stdlib HTTP client in a worker thread to avoid adding dependencies.
+    Network and parsing failures are contained inside this source.
+    """
+    output_file = _artifact_file(artifacts_dir, domain)
+    log.info("crtsh_started", domain=domain)
+    raw = ""
+    try:
+        raw = await asyncio.wait_for(
+            asyncio.to_thread(_fetch_crtsh, domain, CRTSH_TIMEOUT_S),
+            timeout=CRTSH_TIMEOUT_S + 5,
+        )
+    except (asyncio.TimeoutError, HTTPError, URLError, TimeoutError, OSError) as exc:
+        log.warning(
+            "crtsh_failed",
+            domain=domain,
+            error=str(exc),
+            error_type=type(exc).__name__,
+        )
+        _write_artifact(output_file, raw)
+        return []
+
+    _write_artifact(output_file, raw)
+
+    candidates: list[str] = []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        log.warning("crtsh_json_invalid", domain=domain, error=str(exc))
+        candidates = _extract_from_raw(raw, domain)
+    else:
+        candidates = _extract_from_records(data)
+        if not candidates and not isinstance(data, list):
+            log.warning(
+                "crtsh_json_unexpected",
+                domain=domain,
+                data_type=type(data).__name__,
+            )
+            candidates = _extract_from_raw(raw, domain)
+
+    subdomains = deduplicate_subdomains(candidates, [domain])
+    log.info(
+        "crtsh_complete",
+        domain=domain,
+        candidates=len(candidates),
+        normalized=len(subdomains),
+        artifact=str(output_file),
+    )
+    return subdomains
