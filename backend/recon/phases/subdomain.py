@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,16 +14,18 @@ from db.models import Asset, ScanRun, Target
 from db.session import async_session
 from recon.capabilities import registry
 from recon.checkpoint import set_phase_status
-from recon.normalizer import build_source_map, deduplicate_subdomains
+from recon.normalizer import NormalizedAsset, normalize_subdomain_assets
 from recon.source_runner import SourceFn, SourceResult, run_source_safely
 from recon.sources.assetfinder import run_assetfinder
 from recon.sources.crtsh import run_crtsh
 from recon.sources.subfinder import run_subfinder
+from recon.sources.wayback import run_wayback
 
 log = structlog.get_logger()
 
 SOURCES: dict[str, tuple[SourceFn, str | None]] = {
     "crtsh": (run_crtsh, None),
+    "wayback": (run_wayback, None),
     "subfinder": (run_subfinder, "binary.subfinder"),
     "assetfinder": (run_assetfinder, "binary.assetfinder"),
 }
@@ -52,8 +55,7 @@ def _batches(values: list[str], size: int = BATCH_SIZE) -> list[list[str]]:
 
 
 async def _upsert_assets(
-    subdomains: list[str],
-    source_map: dict[str, list[str]],
+    assets: list[NormalizedAsset],
     target_id: int,
     scan_run_id: int,
 ) -> tuple[int, int]:
@@ -67,8 +69,9 @@ async def _upsert_assets(
     new_count = 0
     updated_count = 0
     now = _now_utc()
+    assets_by_value = {asset.value: asset for asset in assets}
 
-    for batch in _batches(subdomains):
+    for batch in _batches(list(assets_by_value)):
         async with async_session() as session:
             existing_assets = (
                 await session.execute(
@@ -81,8 +84,9 @@ async def _upsert_assets(
             existing_by_value = {asset.value: asset for asset in existing_assets}
 
             for subdomain in batch:
-                sources = source_map.get(subdomain, [])
-                existing = existing_by_value.get(subdomain)
+                normalized_asset = assets_by_value[subdomain]
+                sources = normalized_asset.sources
+                existing = existing_by_value.get(normalized_asset.value)
                 if existing:
                     merged_sources = sorted(set(existing.sources or []) | set(sources))
                     existing.last_seen = now
@@ -96,8 +100,8 @@ async def _upsert_assets(
                 session.add(
                     Asset(
                         target_id=target_id,
-                        asset_type="subdomain",
-                        value=subdomain,
+                        asset_type=normalized_asset.asset_type,
+                        value=normalized_asset.value,
                         first_seen=now,
                         last_seen=now,
                         last_scan_id=scan_run_id,
@@ -112,6 +116,29 @@ async def _upsert_assets(
             await session.commit()
 
     return new_count, updated_count
+
+
+def _write_normalized_artifact(
+    artifacts_dir: str,
+    assets: list[NormalizedAsset],
+) -> str | None:
+    path = Path(artifacts_dir) / "subdomains.normalized.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(json.dumps(asset.as_dict(), sort_keys=True) for asset in assets)
+            + ("\n" if assets else ""),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        log.warning(
+            "subdomain_normalized_artifact_write_failed",
+            path=str(path),
+            error=str(exc),
+            error_type=type(exc).__name__,
+        )
+        return None
+    return str(path)
 
 
 async def _update_scan_counts(
@@ -239,15 +266,19 @@ async def run_subdomain_phase(
     all_candidates = [
         candidate for candidates in raw_by_source.values() for candidate in candidates
     ]
-    subdomains = deduplicate_subdomains(all_candidates, root_domains)
-    source_map = build_source_map(raw_by_source, root_domains)
+    normalized_assets = normalize_subdomain_assets(raw_by_source, root_domains)
+    subdomains = [asset.value for asset in normalized_assets]
+    source_map = {asset.value: asset.sources for asset in normalized_assets}
+    normalized_artifact = _write_normalized_artifact(
+        phase_artifacts_dir,
+        normalized_assets,
+    )
 
     new_count = 0
     updated_count = 0
-    if subdomains:
+    if normalized_assets:
         new_count, updated_count = await _upsert_assets(
-            subdomains,
-            source_map,
+            normalized_assets,
             target_id,
             scan_run_id,
         )
@@ -270,6 +301,7 @@ async def run_subdomain_phase(
         "new": new_count,
         "updated": updated_count,
         "partial_success": partial_success,
+        "normalized_artifact": normalized_artifact,
     }
 
     phase_status = "complete" if subdomains else "failed"

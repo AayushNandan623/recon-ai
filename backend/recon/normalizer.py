@@ -4,6 +4,7 @@ import ipaddress
 import json
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -12,6 +13,24 @@ import structlog
 log = structlog.get_logger()
 
 _HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
+
+
+@dataclass(frozen=True)
+class NormalizedAsset:
+    """Normalized asset payload matching the existing Asset ingestion fields."""
+
+    asset_type: str
+    value: str
+    sources: list[str]
+    source_count: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "asset_type": self.asset_type,
+            "value": self.value,
+            "sources": self.sources,
+            "source_count": self.source_count,
+        }
 
 
 def _clean_root_domain(value: str) -> str:
@@ -136,3 +155,25 @@ def build_source_map(
                 continue
             source_map.setdefault(normalized, set()).add(source_name)
     return {subdomain: sorted(sources) for subdomain, sources in source_map.items()}
+
+
+def normalize_subdomain_assets(
+    source_results: dict[str, Iterable[str]],
+    root_domains: list[str],
+) -> list[NormalizedAsset]:
+    """
+    Normalize passive-source results into existing subdomain asset payloads.
+
+    The returned records are deduplicated by normalized hostname and retain all
+    source names that discovered each asset.
+    """
+    source_map = build_source_map(source_results, root_domains)
+    return [
+        NormalizedAsset(
+            asset_type="subdomain",
+            value=subdomain,
+            sources=sources,
+            source_count=len(sources),
+        )
+        for subdomain, sources in sorted(source_map.items())
+    ]
