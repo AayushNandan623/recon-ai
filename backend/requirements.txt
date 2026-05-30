@@ -7,3 +7,4 @@ pydantic-settings==2.14.1
 redis==7.4.0
 arq==0.26.1
 structlog==25.5.0
+dnspython>=2.8

@@ -6,7 +6,11 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from api.assets import router as assets_router
+from api.findings import router as findings_router
+from api.report import router as report_router
 from api.scans import router as scans_router
+from api.sse import router as sse_router
 from api.targets import router as targets_router
 from config import settings
 from db.session import check_database, close_db, init_db
@@ -53,6 +57,10 @@ app.add_middleware(
 API_PREFIX = "/api/v1"
 app.include_router(targets_router, prefix=API_PREFIX)
 app.include_router(scans_router, prefix=API_PREFIX)
+app.include_router(assets_router, prefix=API_PREFIX)
+app.include_router(findings_router, prefix=API_PREFIX)
+app.include_router(report_router, prefix=API_PREFIX)
+app.include_router(sse_router, prefix=API_PREFIX)
 
 
 @app.get("/api/v1/health")
