@@ -5,4 +5,5 @@ asyncpg==0.31.0
 pydantic==2.13.4
 pydantic-settings==2.14.1
 redis==7.4.0
+arq==0.26.1
 structlog==25.5.0

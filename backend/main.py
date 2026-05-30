@@ -6,6 +6,8 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from api.scans import router as scans_router
+from api.targets import router as targets_router
 from config import settings
 from db.session import check_database, close_db, init_db
 from recon.capabilities import build_registry, registry
@@ -47,6 +49,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+API_PREFIX = "/api/v1"
+app.include_router(targets_router, prefix=API_PREFIX)
+app.include_router(scans_router, prefix=API_PREFIX)
 
 
 @app.get("/api/v1/health")
