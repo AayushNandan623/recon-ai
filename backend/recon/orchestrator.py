@@ -12,16 +12,20 @@ from sqlalchemy import select
 from config import settings
 from db.models import ScanPhase, ScanRun, Target
 from db.session import async_session
+from recon.change_detect import detect_all_changes
 from recon.checkpoint import get_phase_statuses, set_phase_status
+from recon.phases.ai import run_ai_phase
 from recon.phases.dns import run_dns_phase
 from recon.phases.http import run_http_phase
+from recon.phases.scoring import run_scoring_phase
 from recon.phases.subdomain import run_subdomain_phase
+from recon.phases.tagging import run_tagging_phase
 from recon.phases.takeover import run_takeover_phase
 from utils.logging import bind_log_context, clear_log_context
 
 log = structlog.get_logger()
 
-PHASE_NAMES = ("subdomain", "dns", "http", "takeover")
+PHASE_NAMES = ("subdomain", "dns", "http", "takeover", "tagging", "scoring", "ai")
 TERMINAL_PHASE_STATUSES = {"complete", "skipped"}
 ScanPhaseFn = Callable[..., Awaitable[dict[str, Any]]]
 
@@ -56,10 +60,16 @@ async def _load_scan_context(scan_run_id: int) -> tuple[ScanRun | None, Target |
 async def _ensure_phase_rows(scan_run_id: int) -> None:
     async with async_session() as session:
         existing = (
-            await session.execute(
-                select(ScanPhase.phase_name).where(ScanPhase.scan_run_id == scan_run_id)
+            (
+                await session.execute(
+                    select(ScanPhase.phase_name).where(
+                        ScanPhase.scan_run_id == scan_run_id
+                    )
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         missing = [phase for phase in PHASE_NAMES if phase not in set(existing)]
         for phase_name in missing:
             session.add(
@@ -250,6 +260,9 @@ async def run_scan(scan_run_id: int) -> dict[str, Any]:
             ("dns", run_dns_phase),
             ("http", run_http_phase),
             ("takeover", run_takeover_phase),
+            ("tagging", run_tagging_phase),
+            ("scoring", run_scoring_phase),
+            ("ai", run_ai_phase),
         )
 
         for phase_name, phase_fn in phases:
@@ -370,7 +383,7 @@ async def run_scan(scan_run_id: int) -> dict[str, Any]:
         else:
             final_status = "complete"
 
-        return await _finalize_scan(
+        final_summary = await _finalize_scan(
             scan_run_id,
             target_id,
             final_status,
@@ -379,5 +392,18 @@ async def run_scan(scan_run_id: int) -> dict[str, Any]:
             degraded_phases=degraded_phases,
             started_at=started_at,
         )
+        try:
+            change_summary = await detect_all_changes(target_id, scan_run_id)
+        except Exception as exc:
+            change_summary = {"error": f"{type(exc).__name__}: {exc}"}
+            log.error(
+                "post_scan_change_detection_failed",
+                scan_run_id=scan_run_id,
+                target_id=target_id,
+                error=change_summary["error"],
+                exc_info=True,
+            )
+        final_summary["change_detection"] = change_summary
+        return final_summary
     finally:
         clear_log_context()

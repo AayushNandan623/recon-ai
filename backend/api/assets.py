@@ -78,6 +78,10 @@ def _clean_optional_filter(value: str | None, field_name: str) -> str | None:
 @router.get("/assets", response_model=list[AssetResponse])
 async def list_assets(
     target_id: Annotated[int | None, Query(ge=1)] = None,
+    alive: bool | None = None,
+    tags: Annotated[str | None, Query(min_length=1)] = None,
+    is_new: bool | None = None,
+    min_score: Annotated[int | None, Query(ge=0, le=100)] = None,
     source: Annotated[str | None, Query(min_length=1, max_length=100)] = None,
     hostname: Annotated[str | None, Query(min_length=1, max_length=500)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
@@ -85,6 +89,7 @@ async def list_assets(
 ) -> list[Asset]:
     source_filter = _clean_optional_filter(source, "source")
     hostname_filter = _clean_optional_filter(hostname, "hostname")
+    tag_filters = [tag.strip() for tag in (tags or "").split(",") if tag.strip()]
 
     try:
         async with async_session() as session:
@@ -94,14 +99,24 @@ async def list_assets(
             )
             if target_id is not None:
                 statement = statement.where(Asset.target_id == target_id)
+            if alive is not None:
+                statement = statement.where(Asset.is_alive.is_(alive))
+            if tag_filters:
+                statement = statement.where(Asset.tags.contains(tag_filters))
+            if is_new is not None:
+                statement = statement.where(Asset.is_new.is_(is_new))
+            if min_score is not None:
+                statement = statement.where(Asset.interest_score >= min_score)
             if source_filter is not None:
                 statement = statement.where(Asset.sources.contains([source_filter]))
             if hostname_filter is not None:
                 statement = statement.where(Asset.value.ilike(f"%{hostname_filter}%"))
 
             assets = (
-                await session.execute(statement.offset(offset).limit(limit))
-            ).scalars().all()
+                (await session.execute(statement.offset(offset).limit(limit)))
+                .scalars()
+                .all()
+            )
     except HTTPException:
         raise
     except SQLAlchemyError as exc:

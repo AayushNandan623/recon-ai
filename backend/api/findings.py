@@ -16,6 +16,7 @@ log = structlog.get_logger()
 router = APIRouter()
 
 ALLOWED_SEVERITIES = {"info", "low", "medium", "high", "critical"}
+ALLOWED_STATUSES = {"open", "investigating", "false_positive", "resolved", "reported"}
 
 
 class FindingResponse(BaseModel):
@@ -42,6 +43,28 @@ class FindingResponse(BaseModel):
     status: str
     notes: str
     is_new: bool
+
+
+class FindingUpdate(BaseModel):
+    status: str | None = None
+    notes: str | None = None
+
+    @classmethod
+    def _normalize_status(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ALLOWED_STATUSES:
+            raise ValueError(
+                f"status must be one of: {', '.join(sorted(ALLOWED_STATUSES))}"
+            )
+        return normalized
+
+    def normalized_changes(self) -> dict[str, str]:
+        changes = self.model_dump(exclude_unset=True)
+        if "status" in changes and changes["status"] is not None:
+            changes["status"] = self._normalize_status(changes["status"])
+        if "notes" in changes and changes["notes"] is not None:
+            changes["notes"] = changes["notes"].strip()
+        return changes
 
 
 def _clean_optional_filter(value: str | None, field_name: str) -> str | None:
@@ -75,11 +98,22 @@ async def list_findings(
     severity: Annotated[str | None, Query(min_length=1, max_length=20)] = None,
     finding_type: Annotated[str | None, Query(min_length=1, max_length=50)] = None,
     target_id: Annotated[int | None, Query(ge=1)] = None,
+    finding_status: Annotated[
+        str | None, Query(alias="status", min_length=1, max_length=20)
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[Finding]:
     severity_filter = _validate_severity(severity)
     finding_type_filter = _clean_optional_filter(finding_type, "finding_type")
+    status_filter = _clean_optional_filter(finding_status, "status")
+    if status_filter is not None:
+        status_filter = status_filter.lower()
+        if status_filter not in ALLOWED_STATUSES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"status must be one of: {', '.join(sorted(ALLOWED_STATUSES))}",
+            )
 
     try:
         async with async_session() as session:
@@ -93,10 +127,14 @@ async def list_findings(
                 statement = statement.where(Finding.finding_type == finding_type_filter)
             if target_id is not None:
                 statement = statement.where(Finding.target_id == target_id)
+            if status_filter is not None:
+                statement = statement.where(Finding.status == status_filter)
 
             findings = (
-                await session.execute(statement.offset(offset).limit(limit))
-            ).scalars().all()
+                (await session.execute(statement.offset(offset).limit(limit)))
+                .scalars()
+                .all()
+            )
     except HTTPException:
         raise
     except SQLAlchemyError as exc:
@@ -164,3 +202,25 @@ async def get_finding(finding_id: int) -> Finding:
         asset_id=finding.asset_id,
     )
     return finding
+
+
+@router.patch("/findings/{finding_id}", response_model=FindingResponse)
+async def update_finding(finding_id: int, body: FindingUpdate) -> Finding:
+    try:
+        changes = body.normalized_changes()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        async with async_session() as session:
+            finding = await session.get(Finding, finding_id)
+            if finding is None:
+                raise HTTPException(status_code=404, detail="finding not found")
+            for field_name, value in changes.items():
+                setattr(finding, field_name, value)
+            await session.commit()
+            await session.refresh(finding)
+            return finding
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail="failed to update finding") from exc

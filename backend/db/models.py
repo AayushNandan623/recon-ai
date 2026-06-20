@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -27,7 +28,9 @@ class Target(Base):
     __tablename__ = "targets"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
@@ -61,7 +64,9 @@ class ScanRun(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     target_id: Mapped[int] = mapped_column(ForeignKey("targets.id"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -91,7 +96,9 @@ class ScanPhase(Base):
     scan_run_id: Mapped[int] = mapped_column(ForeignKey("scan_runs.id"), nullable=False)
     phase_name: Mapped[str] = mapped_column(String(50), nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="pending")
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -104,7 +111,7 @@ class ScanPhase(Base):
 
     __table_args__ = (
         UniqueConstraint("scan_run_id", "phase_name", name="uq_scan_phase"),
-        Index("ix_scan_phases_run_id", "scan_run_id"),
+        Index("ix_scan_phases_run_phase", "scan_run_id", "phase_name"),
     )
 
 
@@ -113,9 +120,16 @@ class Asset(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     target_id: Mapped[int] = mapped_column(ForeignKey("targets.id"), nullable=False)
-    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    last_scan_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    first_seen: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+    last_seen: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+    last_scan_id: Mapped[int | None] = mapped_column(
+        ForeignKey("scan_runs.id", name="fk_assets_last_scan_id_scan_runs"),
+        nullable=True,
+    )
 
     asset_type: Mapped[str] = mapped_column(String(30), default="subdomain")
     value: Mapped[str] = mapped_column(String(500), nullable=False)
@@ -168,8 +182,19 @@ class Asset(Base):
     __table_args__ = (
         UniqueConstraint("target_id", "asset_type", "value", name="uq_asset"),
         Index("ix_assets_target_alive", "target_id", "is_alive"),
-        Index("ix_assets_target_takeover", "target_id", "is_takeover_candidate"),
-        Index("ix_assets_score", "interest_score"),
+        Index(
+            "ix_assets_target_takeover",
+            "target_id",
+            "is_takeover_candidate",
+            postgresql_where=text("is_takeover_candidate = true"),
+        ),
+        Index(
+            "ix_assets_target_is_new",
+            "target_id",
+            "is_new",
+            postgresql_where=text("is_new = true"),
+        ),
+        Index("ix_assets_score", text("interest_score DESC")),
         Index("ix_assets_tags", "tags", postgresql_using="gin"),
         Index("ix_assets_sources", "sources", postgresql_using="gin"),
     )
@@ -180,8 +205,16 @@ class AssetSnapshot(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), nullable=False)
-    scan_run_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    scan_run_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "scan_runs.id",
+            name="fk_asset_snapshots_scan_run_id_scan_runs",
+        ),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
     is_alive: Mapped[bool] = mapped_column(Boolean, default=False)
     a_records: Mapped[list[str]] = mapped_column(ARRAY(String), default=list)
     cname: Mapped[str] = mapped_column(String(500), default="")
@@ -202,10 +235,16 @@ class AssetRelation(Base):
     __tablename__ = "asset_relations"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    source_asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), nullable=False)
-    target_asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), nullable=False)
+    source_asset_id: Mapped[int] = mapped_column(
+        ForeignKey("assets.id"), nullable=False
+    )
+    target_asset_id: Mapped[int] = mapped_column(
+        ForeignKey("assets.id"), nullable=False
+    )
     relation_type: Mapped[str] = mapped_column(String(50), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
 
     __table_args__ = (
         UniqueConstraint("source_asset_id", "relation_type", name="uq_asset_relation"),
@@ -218,8 +257,13 @@ class Finding(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     target_id: Mapped[int] = mapped_column(ForeignKey("targets.id"), nullable=False)
     asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), nullable=False)
-    scan_run_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    scan_run_id: Mapped[int] = mapped_column(
+        ForeignKey("scan_runs.id", name="fk_findings_scan_run_id_scan_runs"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )

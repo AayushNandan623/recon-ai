@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     shodan_key: str = ""
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
+    ai_api_key: str = ""
+    ai_api_base: str = ""
+    ai_model_name: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

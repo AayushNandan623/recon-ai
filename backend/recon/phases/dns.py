@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Iterable
 
 import structlog
@@ -24,7 +26,7 @@ DEFAULT_CACHE_TTL_SECONDS = 900
 DEFAULT_RECORD_TIMEOUT_SECONDS = 4.0
 DEFAULT_RETRIES = 2
 MAX_CNAME_DEPTH = 8
-DNS_RECORD_TYPES = ("A", "AAAA", "CNAME", "NS")
+DNS_RECORD_TYPES = ("A", "AAAA", "CNAME", "MX", "NS", "TXT")
 
 
 @dataclass(slots=True)
@@ -53,7 +55,9 @@ class DNSEnrichmentResult:
     aaaa_records: list[str] = field(default_factory=list)
     cname: str = ""
     cname_chain: list[str] = field(default_factory=list)
+    mx_records: list[str] = field(default_factory=list)
     ns_records: list[str] = field(default_factory=list)
+    txt_records: list[str] = field(default_factory=list)
     dns_resolves: bool = False
     cloud_provider: str = ""
     cdn: str = ""
@@ -73,7 +77,9 @@ class DNSEnrichmentResult:
             "aaaa_records": self.aaaa_records,
             "cname": self.cname,
             "cname_chain": self.cname_chain,
+            "mx_records": self.mx_records,
             "ns_records": self.ns_records,
+            "txt_records": self.txt_records,
             "dns_resolves": self.dns_resolves,
             "cloud_provider": self.cloud_provider,
             "cdn": self.cdn,
@@ -232,6 +238,16 @@ def _extract_records(answer: Any, record_type: str) -> list[str]:
         if record_type in {"CNAME", "NS"}:
             target = getattr(item, "target", None)
             records.append(normalize_dns_name(str(target or item)))
+        elif record_type == "MX":
+            exchange = normalize_dns_name(str(getattr(item, "exchange", "")))
+            preference = getattr(item, "preference", None)
+            records.append(
+                f"{preference} {exchange}" if preference is not None else exchange
+            )
+        elif record_type == "TXT" and hasattr(item, "strings"):
+            records.append(
+                b"".join(item.strings).decode("utf-8", errors="replace").strip()
+            )
         else:
             records.append(str(item).strip())
     return [record for record in records if record]
@@ -271,7 +287,9 @@ async def enrich_hostname(
         async with semaphore:
             return await resolver.resolve(normalized_hostname, record_type)
 
-    query_results = await asyncio.gather(*(query(record_type) for record_type in DNS_RECORD_TYPES))
+    query_results = await asyncio.gather(
+        *(query(record_type) for record_type in DNS_RECORD_TYPES)
+    )
     queries = {result.record_type: result for result in query_results}
 
     cname_chain = list(queries["CNAME"].records)
@@ -285,7 +303,9 @@ async def enrich_hostname(
                 next_result = await resolver.resolve(current, "CNAME")
         if next_result.record_type == "CNAME":
             queries[f"CNAME:{current}"] = next_result
-        next_targets = [target for target in next_result.records if target not in seen_cnames]
+        next_targets = [
+            target for target in next_result.records if target not in seen_cnames
+        ]
         if not next_targets:
             break
         current = next_targets[0]
@@ -294,9 +314,13 @@ async def enrich_hostname(
 
     a_records = _dedupe_sorted(queries["A"].records)
     aaaa_records = _dedupe_sorted(queries["AAAA"].records)
+    mx_records = _dedupe_sorted(queries["MX"].records)
     ns_records = _dedupe_sorted(queries["NS"].records)
+    txt_records = _dedupe_sorted(queries["TXT"].records)
     cname_chain = _dedupe_preserve_order(cname_chain)
-    detection: CloudDetection = detect_provider(cnames=cname_chain, nameservers=ns_records)
+    detection: CloudDetection = detect_provider(
+        cnames=cname_chain, nameservers=ns_records
+    )
     errors = [
         f"{key}: {query_result.error}"
         for key, query_result in queries.items()
@@ -309,7 +333,9 @@ async def enrich_hostname(
         aaaa_records=aaaa_records,
         cname=cname_chain[0] if cname_chain else "",
         cname_chain=cname_chain,
+        mx_records=mx_records,
         ns_records=ns_records,
+        txt_records=txt_records,
         dns_resolves=bool(a_records or aaaa_records),
         cloud_provider=detection.provider,
         cdn=detection.cdn,
@@ -317,7 +343,9 @@ async def enrich_hostname(
         takeover_service=detection.takeover_service,
         takeover_status="unverified" if detection.is_takeover_candidate else "",
         provider_matches=[match.as_dict() for match in detection.matches],
-        dangling_candidates=[match.as_dict() for match in detection.dangling_candidates],
+        dangling_candidates=[
+            match.as_dict() for match in detection.dangling_candidates
+        ],
         queries=queries,
         errors=errors,
         duration_ms=int((time.perf_counter() - started) * 1000),
@@ -335,22 +363,33 @@ async def enrich_hostnames(
     normalized = [normalize_dns_name(hostname) for hostname in hostnames]
     normalized = sorted({hostname for hostname in normalized if hostname})
     return await asyncio.gather(
-        *(enrich_hostname(hostname, dns_resolver, semaphore=semaphore) for hostname in normalized)
+        *(
+            enrich_hostname(hostname, dns_resolver, semaphore=semaphore)
+            for hostname in normalized
+        )
     )
 
 
-async def _load_asset_hostnames(target_id: int, subdomains: list[str] | None) -> list[str]:
+async def _load_asset_hostnames(
+    target_id: int, subdomains: list[str] | None
+) -> list[str]:
     if subdomains:
-        return sorted({normalize_dns_name(subdomain) for subdomain in subdomains if subdomain})
+        return sorted(
+            {normalize_dns_name(subdomain) for subdomain in subdomains if subdomain}
+        )
 
     async with async_session() as session:
         assets = (
-            await session.execute(
-                select(Asset.value)
-                .where(Asset.target_id == target_id)
-                .where(Asset.asset_type == "subdomain")
+            (
+                await session.execute(
+                    select(Asset.value)
+                    .where(Asset.target_id == target_id)
+                    .where(Asset.asset_type == "subdomain")
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
     return sorted({normalize_dns_name(asset) for asset in assets if asset})
 
 
@@ -367,13 +406,17 @@ async def _persist_results(
         values = [result.hostname for result in batch]
         async with async_session() as session:
             assets = (
-                await session.execute(
-                    select(Asset)
-                    .where(Asset.target_id == target_id)
-                    .where(Asset.asset_type == "subdomain")
-                    .where(Asset.value.in_(values))
+                (
+                    await session.execute(
+                        select(Asset)
+                        .where(Asset.target_id == target_id)
+                        .where(Asset.asset_type == "subdomain")
+                        .where(Asset.value.in_(values))
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             by_value = {asset.value: asset for asset in assets}
 
             for result in batch:
@@ -386,7 +429,9 @@ async def _persist_results(
                 asset.aaaa_records = result.aaaa_records
                 asset.cname = result.cname
                 asset.cname_chain = result.cname_chain
+                asset.mx_records = result.mx_records
                 asset.ns_records = result.ns_records
+                asset.txt_records = result.txt_records
                 asset.dns_resolves = result.dns_resolves
                 asset.is_alive = result.dns_resolves
                 asset.cloud_provider = result.cloud_provider
@@ -414,6 +459,30 @@ async def _persist_results(
     return updated, snapshots
 
 
+def _write_dns_artifact(
+    artifacts_dir: str | None,
+    results: list[DNSEnrichmentResult],
+) -> str | None:
+    if not artifacts_dir:
+        return None
+    path = Path(artifacts_dir) / "dns" / "dnsx.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = "".join(
+            json.dumps(result.as_dict(), sort_keys=True) + "\n" for result in results
+        )
+        path.write_text(content, encoding="utf-8")
+        return str(path)
+    except OSError as exc:
+        log.warning(
+            "dns_artifact_write_failed",
+            path=str(path),
+            error=str(exc),
+            error_type=type(exc).__name__,
+        )
+        return None
+
+
 def _summarize(results: list[DNSEnrichmentResult]) -> dict[str, Any]:
     query_statuses: dict[str, int] = {}
     providers: dict[str, int] = {}
@@ -422,7 +491,9 @@ def _summarize(results: list[DNSEnrichmentResult]) -> dict[str, Any]:
         for query in result.queries.values():
             query_statuses[query.status] = query_statuses.get(query.status, 0) + 1
         if result.cloud_provider:
-            providers[result.cloud_provider] = providers.get(result.cloud_provider, 0) + 1
+            providers[result.cloud_provider] = (
+                providers.get(result.cloud_provider, 0) + 1
+            )
         if result.cdn:
             cdns[result.cdn] = cdns.get(result.cdn, 0) + 1
 
@@ -458,6 +529,7 @@ async def run_dns_phase(
         ]
 
     if not hostnames:
+        artifact_path = _write_dns_artifact(artifacts_dir, [])
         summary = {
             "count": 0,
             "resolved": 0,
@@ -467,6 +539,7 @@ async def run_dns_phase(
             "cdns": {},
             "query_statuses": {},
             "with_errors": 0,
+            "artifact_path": artifact_path,
         }
         await set_phase_status(
             scan_run_id,
@@ -482,7 +555,12 @@ async def run_dns_phase(
     try:
         results = await enrich_hostnames(hostnames)
     except RuntimeError as exc:
-        summary = {"count": 0, "resolved": 0, "error": str(exc)}
+        summary = {
+            "count": 0,
+            "resolved": 0,
+            "artifact_path": _write_dns_artifact(artifacts_dir, []),
+            "error": str(exc),
+        }
         await set_phase_status(
             scan_run_id,
             "dns",
@@ -492,14 +570,18 @@ async def run_dns_phase(
             result_summary=summary,
             error_message=str(exc),
         )
-        log.error("dns_phase_dependency_missing", scan_run_id=scan_run_id, error=str(exc))
+        log.error(
+            "dns_phase_dependency_missing", scan_run_id=scan_run_id, error=str(exc)
+        )
         return {"results": [], **summary}
 
+    artifact_path = _write_dns_artifact(artifacts_dir, results)
     updated, snapshots = await _persist_results(target_id, scan_run_id, results)
     summary = {
         **_summarize(results),
         "updated": updated,
         "snapshots": snapshots,
+        "artifact_path": artifact_path,
     }
     await set_phase_status(
         scan_run_id,

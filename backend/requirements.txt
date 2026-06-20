@@ -2,9 +2,10 @@ fastapi==0.136.1
 uvicorn[standard]==0.47.0
 sqlalchemy[asyncio]==2.0.49
 asyncpg==0.31.0
+alembic==1.13.1
 pydantic==2.13.4
 pydantic-settings==2.14.1
-redis==7.4.0
+redis==5.0.4
 arq==0.26.1
 structlog==25.5.0
 dnspython>=2.8

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.assets import router as assets_router
+from api.changes import router as changes_router
 from api.findings import router as findings_router
 from api.report import router as report_router
 from api.scans import router as scans_router
@@ -31,7 +32,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     required_missing = capabilities.required_missing()
     startup_status = {
-        "status": "healthy" if db_reachable and schema_ready and not required_missing else "degraded",
+        "status": "healthy"
+        if db_reachable and schema_ready and not required_missing
+        else "degraded",
         "database": {"available": db_reachable, "reason": db_reason},
         "schema": {"available": schema_ready, "reason": schema_reason},
         "required_missing": [capability.name for capability in required_missing],
@@ -58,6 +61,7 @@ API_PREFIX = "/api/v1"
 app.include_router(targets_router, prefix=API_PREFIX)
 app.include_router(scans_router, prefix=API_PREFIX)
 app.include_router(assets_router, prefix=API_PREFIX)
+app.include_router(changes_router, prefix=API_PREFIX)
 app.include_router(findings_router, prefix=API_PREFIX)
 app.include_router(report_router, prefix=API_PREFIX)
 app.include_router(sse_router, prefix=API_PREFIX)

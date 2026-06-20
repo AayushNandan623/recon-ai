@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -78,7 +78,30 @@ async def _enqueue_scan(scan_run_id: int) -> None:
 
     redis = await create_pool(RedisSettings.from_dsn(settings.redis_url))
     try:
-        await redis.enqueue_job(worker_run_scan.__name__, scan_run_id)
+        await redis.enqueue_job(
+            worker_run_scan.__name__,
+            scan_run_id,
+            _job_id=f"scan:{scan_run_id}",
+        )
+    finally:
+        close = getattr(redis, "aclose", None) or getattr(redis, "close", None)
+        if close is not None:
+            result = close()
+            if hasattr(result, "__await__"):
+                await result
+
+
+async def _abort_scan_job(scan_run_id: int) -> bool:
+    try:
+        from arq import create_pool
+        from arq.connections import RedisSettings
+        from arq.jobs import Job
+    except ImportError as exc:  # pragma: no cover - depends on runtime image
+        raise RuntimeError("ARQ is not installed") from exc
+
+    redis = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+    try:
+        return await Job(f"scan:{scan_run_id}", redis).abort(timeout=5)
     finally:
         close = getattr(redis, "aclose", None) or getattr(redis, "close", None)
         if close is not None:
@@ -110,7 +133,9 @@ async def _mark_scan_enqueue_failed(scan_run_id: int, error: str) -> None:
     response_model=ScanDetailResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def start_scan(target_id: int, body: ScanCreate | None = None) -> ScanDetailResponse:
+async def start_scan(
+    target_id: int, body: ScanCreate | None = None
+) -> ScanDetailResponse:
     if target_id < 1:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -225,8 +250,10 @@ async def list_scans(
             if target_id is not None:
                 statement = statement.where(ScanRun.target_id == target_id)
             scans = (
-                await session.execute(statement.offset(offset).limit(limit))
-            ).scalars().all()
+                (await session.execute(statement.offset(offset).limit(limit)))
+                .scalars()
+                .all()
+            )
     except SQLAlchemyError as exc:
         log.error(
             "scan_list_failed",
@@ -240,7 +267,13 @@ async def list_scans(
             detail="failed to list scans",
         ) from exc
 
-    log.info("scans_listed", count=len(scans), target_id=target_id, limit=limit, offset=offset)
+    log.info(
+        "scans_listed",
+        count=len(scans),
+        target_id=target_id,
+        limit=limit,
+        offset=offset,
+    )
     return list(scans)
 
 
@@ -262,12 +295,16 @@ async def get_scan(scan_run_id: int) -> ScanDetailResponse:
                     detail="scan not found",
                 )
             phases = (
-                await session.execute(
-                    select(ScanPhase)
-                    .where(ScanPhase.scan_run_id == scan_run_id)
-                    .order_by(ScanPhase.id.asc())
+                (
+                    await session.execute(
+                        select(ScanPhase)
+                        .where(ScanPhase.scan_run_id == scan_run_id)
+                        .order_by(ScanPhase.id.asc())
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
     except HTTPException:
         raise
     except SQLAlchemyError as exc:
@@ -285,3 +322,58 @@ async def get_scan(scan_run_id: int) -> ScanDetailResponse:
 
     log.info("scan_retrieved", scan_run_id=scan_run_id, phase_count=len(phases))
     return ScanDetailResponse.model_validate({**scan_run.__dict__, "phases": phases})
+
+
+@router.delete("/scans/{scan_run_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def cancel_scan(scan_run_id: int) -> Response:
+    async with async_session() as session:
+        scan_run = await session.get(ScanRun, scan_run_id)
+        if scan_run is None:
+            raise HTTPException(status_code=404, detail="scan not found")
+        if scan_run.status not in {"queued", "running"}:
+            raise HTTPException(
+                status_code=409,
+                detail=f"scan is already {scan_run.status}",
+            )
+
+    try:
+        aborted = await _abort_scan_job(scan_run_id)
+    except Exception as exc:
+        log.error("scan_cancel_failed", scan_run_id=scan_run_id, exc_info=True)
+        raise HTTPException(
+            status_code=503, detail="failed to contact scan worker"
+        ) from exc
+    if not aborted:
+        raise HTTPException(status_code=409, detail="scan job could not be aborted")
+
+    completed_at = datetime.now(UTC)
+    try:
+        async with async_session() as session:
+            scan_run = await session.get(ScanRun, scan_run_id)
+            if scan_run is not None:
+                scan_run.status = "cancelled"
+                scan_run.current_phase = "cancelled"
+                scan_run.completed_at = completed_at
+                scan_run.error_message = "cancelled by user"
+            phases = (
+                (
+                    await session.execute(
+                        select(ScanPhase)
+                        .where(ScanPhase.scan_run_id == scan_run_id)
+                        .where(ScanPhase.status.in_(("pending", "running")))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for phase in phases:
+                phase.status = "skipped"
+                phase.completed_at = completed_at
+                phase.error_message = "scan cancelled"
+            await session.commit()
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="worker stopped but cancellation status could not be persisted",
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

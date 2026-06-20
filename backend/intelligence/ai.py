@@ -59,6 +59,9 @@ class AIConfig:
     gemini_api_key: str
     anthropic_api_key: str
     anthropic_model: str
+    openai_api_key: str
+    openai_api_base: str
+    openai_model_name: str
     timeout_seconds: int
 
 
@@ -94,6 +97,9 @@ def _config() -> AIConfig:
         anthropic_api_key=_env("ANTHROPIC_API_KEY", settings.anthropic_api_key),
         anthropic_model=_env("ANTHROPIC_MODEL", DEFAULT_CLAUDE_MODEL)
         or DEFAULT_CLAUDE_MODEL,
+        openai_api_key=_env("AI_API_KEY", settings.ai_api_key),
+        openai_api_base=_env("AI_API_BASE", settings.ai_api_base),
+        openai_model_name=_env("AI_MODEL_NAME", settings.ai_model_name),
         timeout_seconds=max(1, _env_int("AI_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)),
     )
 
@@ -113,9 +119,19 @@ def _has_claude(config: AIConfig | None = None) -> bool:
     return bool(cfg.anthropic_api_key)
 
 
+def _has_openai_compatible(config: AIConfig | None = None) -> bool:
+    cfg = config or _config()
+    return bool(cfg.openai_api_key and cfg.openai_api_base and cfg.openai_model_name)
+
+
 def ai_available() -> bool:
     cfg = _config()
-    return _has_vertex(cfg) or _has_gemini_key(cfg) or _has_claude(cfg)
+    return (
+        _has_vertex(cfg)
+        or _has_gemini_key(cfg)
+        or _has_claude(cfg)
+        or _has_openai_compatible(cfg)
+    )
 
 
 def available_providers() -> dict[str, bool]:
@@ -124,6 +140,7 @@ def available_providers() -> dict[str, bool]:
         "vertex_iam": _has_vertex(cfg),
         "gemini_api_key": _has_gemini_key(cfg),
         "claude": _has_claude(cfg),
+        "openai_compatible": _has_openai_compatible(cfg),
     }
 
 
@@ -134,6 +151,17 @@ def _extract_text(payload: dict[str, Any]) -> str:
         text = "".join(str(part.get("text", "")) for part in parts)
         if text.strip():
             return text
+
+    choices = payload.get("choices") or []
+    if choices:
+        message = choices[0].get("message", {})
+        text = message.get("content", "")
+        if isinstance(text, list):
+            text = "".join(
+                str(part.get("text", "")) for part in text if isinstance(part, dict)
+            )
+        if str(text).strip():
+            return str(text)
 
     content = payload.get("content") or []
     if content:
@@ -201,7 +229,9 @@ def _metadata_token_sync(timeout_seconds: int) -> str | None:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(request, timeout=min(timeout_seconds, 5)) as response:
+        with urllib.request.urlopen(
+            request, timeout=min(timeout_seconds, 5)
+        ) as response:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
             token = str(payload.get("access_token") or "").strip()
             return token or None
@@ -247,8 +277,12 @@ def _authorized_user_adc_token_sync(timeout_seconds: int) -> str | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=min(timeout_seconds, 10)) as response:
-            token_payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        with urllib.request.urlopen(
+            request, timeout=min(timeout_seconds, 10)
+        ) as response:
+            token_payload = json.loads(
+                response.read().decode("utf-8", errors="replace")
+            )
             token = str(token_payload.get("access_token") or "").strip()
             return token or None
     except Exception as exc:
@@ -296,7 +330,9 @@ async def _vertex_access_token(timeout_seconds: int) -> str:
     if token:
         return token
 
-    raise AIUnavailableError("Vertex IAM selected but no ADC or metadata token is available")
+    raise AIUnavailableError(
+        "Vertex IAM selected but no ADC or metadata token is available"
+    )
 
 
 def _gemini_payload(prompt: str, max_tokens: int, temperature: float) -> dict[str, Any]:
@@ -418,6 +454,49 @@ async def _call_claude(
     return text
 
 
+async def _call_openai_compatible(
+    system: str,
+    user: str,
+    *,
+    max_tokens: int = 2048,
+    temperature: float = 0.1,
+    config: AIConfig | None = None,
+) -> str:
+    cfg = config or _config()
+    if not _has_openai_compatible(cfg):
+        raise AIUnavailableError("OpenAI-compatible provider is not configured")
+
+    url = cfg.openai_api_base.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = f"{url}/chat/completions"
+    t0 = time.monotonic()
+    async with _llm_semaphore:
+        payload = await _post_json(
+            url,
+            payload={
+                "model": cfg.openai_model_name,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            },
+            headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
+            timeout_seconds=cfg.timeout_seconds,
+        )
+    text = _extract_text(payload)
+    log.info(
+        "llm_call_complete",
+        provider="openai_compatible",
+        model=cfg.openai_model_name,
+        duration_ms=int((time.monotonic() - t0) * 1000),
+        input_chars=len(system) + len(user),
+        output_chars=len(text),
+    )
+    return text
+
+
 async def _call_gemini(
     prompt: str,
     *,
@@ -467,6 +546,96 @@ async def _call_gemini(
     raise AIUnavailableError("; ".join(errors) or "Gemini is not configured")
 
 
+class AIProviderAdapter:
+    name = "provider"
+
+    def configured(self, config: AIConfig) -> bool:
+        raise NotImplementedError
+
+    async def generate(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int,
+        temperature: float,
+        config: AIConfig,
+    ) -> str:
+        raise NotImplementedError
+
+
+class GeminiAdapter(AIProviderAdapter):
+    name = "gemini"
+
+    def configured(self, config: AIConfig) -> bool:
+        return _has_vertex(config) or _has_gemini_key(config)
+
+    async def generate(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int,
+        temperature: float,
+        config: AIConfig,
+    ) -> str:
+        prompt = f"{system.strip()}\n\n{user.strip()}".strip()
+        return await _call_gemini(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            config=config,
+        )
+
+
+class ClaudeAdapter(AIProviderAdapter):
+    name = "claude"
+
+    def configured(self, config: AIConfig) -> bool:
+        return _has_claude(config)
+
+    async def generate(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int,
+        temperature: float,
+        config: AIConfig,
+    ) -> str:
+        return await _call_claude(
+            system,
+            user,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            config=config,
+        )
+
+
+class OpenAICompatibleAdapter(AIProviderAdapter):
+    name = "openai_compatible"
+
+    def configured(self, config: AIConfig) -> bool:
+        return _has_openai_compatible(config)
+
+    async def generate(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int,
+        temperature: float,
+        config: AIConfig,
+    ) -> str:
+        return await _call_openai_compatible(
+            system,
+            user,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            config=config,
+        )
+
+
 async def _call_preferred(
     system: str,
     user: str,
@@ -476,37 +645,31 @@ async def _call_preferred(
     temperature: float = 0.1,
 ) -> str:
     cfg = _config()
-    prompt = f"{system.strip()}\n\n{user.strip()}".strip()
-    providers = ("claude", "gemini") if prefer_claude else ("gemini", "claude")
+    gemini = GeminiAdapter()
+    claude = ClaudeAdapter()
+    openai = OpenAICompatibleAdapter()
+    providers = (claude, gemini, openai) if prefer_claude else (gemini, claude, openai)
     errors: list[str] = []
-
     for provider in providers:
+        if not provider.configured(cfg):
+            errors.append(f"{provider.name}: not configured")
+            continue
         try:
-            if provider == "claude":
-                return await _call_claude(
-                    system,
-                    user,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    config=cfg,
-                )
-            return await _call_gemini(
-                prompt,
+            return await provider.generate(
+                system,
+                user,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 config=cfg,
             )
-        except AIUnavailableError as exc:
-            errors.append(f"{provider}: {exc}")
         except Exception as exc:
-            errors.append(f"{provider}: {type(exc).__name__}: {exc}")
+            errors.append(f"{provider.name}: {type(exc).__name__}: {exc}")
             log.warning(
                 "llm_provider_failed",
-                provider=provider,
+                provider=provider.name,
                 error=str(exc),
                 error_type=type(exc).__name__,
             )
-
     raise AIUnavailableError("; ".join(errors) or "No LLM provider configured")
 
 
@@ -600,18 +763,30 @@ def _fallback_priority(finding: Any) -> dict[str, Any]:
     return {
         "id": getattr(finding, "id", None),
         "priority_score": max(0, min(100, base)),
-        "bounty_likelihood": "high" if base >= 70 else "medium" if base >= 40 else "low",
+        "bounty_likelihood": "high"
+        if base >= 70
+        else "medium"
+        if base >= 40
+        else "low",
         "reasoning": "Heuristic fallback priority because AI scoring is unavailable.",
         "suggested_action": "Review the finding evidence and verify it manually.",
     }
 
 
-def _normalize_priority_result(raw: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+def finding_heuristic_score(finding: Any) -> int:
+    return int(_fallback_priority(finding)["priority_score"])
+
+
+def _normalize_priority_result(
+    raw: dict[str, Any], fallback: dict[str, Any]
+) -> dict[str, Any]:
     try:
         score = int(raw.get("priority_score", fallback["priority_score"]))
     except (TypeError, ValueError):
         score = int(fallback["priority_score"])
-    likelihood = str(raw.get("bounty_likelihood", fallback["bounty_likelihood"])).lower()
+    likelihood = str(
+        raw.get("bounty_likelihood", fallback["bounty_likelihood"])
+    ).lower()
     if likelihood not in {"low", "medium", "high", "very_high"}:
         likelihood = fallback["bounty_likelihood"]
     return {
@@ -629,6 +804,8 @@ def _normalize_priority_result(raw: dict[str, Any], fallback: dict[str, Any]) ->
 async def prioritize_findings_batch(
     findings: list[Any],
     target_name: str = "",
+    *,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
     selected = list(findings[:MAX_BATCH_FINDINGS])
     fallbacks = [_fallback_priority(finding) for finding in selected]
@@ -656,10 +833,16 @@ async def prioritize_findings_batch(
 
         results: list[dict[str, Any]] = []
         for index, fallback in enumerate(fallbacks):
-            item = parsed[index] if index < len(parsed) and isinstance(parsed[index], dict) else {}
+            item = (
+                parsed[index]
+                if index < len(parsed) and isinstance(parsed[index], dict)
+                else {}
+            )
             results.append(_normalize_priority_result(item, fallback))
         return results
     except Exception as exc:
+        if strict:
+            raise
         log.warning(
             "ai_prioritize_findings_degraded",
             target_name=target_name,
@@ -670,7 +853,9 @@ async def prioritize_findings_batch(
         return fallbacks
 
 
-async def explain_finding(finding: Any, asset: Any | None = None) -> dict[str, Any] | None:
+async def explain_finding(
+    finding: Any, asset: Any | None = None
+) -> dict[str, Any] | None:
     system = (
         "You explain recon findings to security researchers. Be concise, specific, "
         "and focused on passive verification. Do not suggest exploitation."
@@ -702,7 +887,9 @@ async def summarize_findings(
     if not findings:
         return "No findings were available to summarize."
 
-    severity_counts = Counter(getattr(finding, "severity", "info") for finding in findings)
+    severity_counts = Counter(
+        getattr(finding, "severity", "info") for finding in findings
+    )
     system = (
         "You summarize recon findings for a bug bounty workflow. Keep it short, "
         "specific, and action-oriented. Use Markdown."
@@ -731,7 +918,9 @@ async def summarize_findings(
         return f"## Summary\n{len(findings)} findings were observed, including {high} high or critical findings. AI summary unavailable."
 
 
-async def explain_takeover_candidate(asset: Any, finding: Any | None = None) -> dict[str, Any] | None:
+async def explain_takeover_candidate(
+    asset: Any, finding: Any | None = None
+) -> dict[str, Any] | None:
     system = (
         "You are a senior bug bounty hunter specializing in subdomain takeovers. "
         "Explain what was found and how to verify it passively. Never suggest claiming "
@@ -767,7 +956,9 @@ async def explain_takeover_candidate(asset: Any, finding: Any | None = None) -> 
         return None
 
 
-async def explain_takeover(asset: Any, finding: Any | None = None) -> dict[str, Any] | None:
+async def explain_takeover(
+    asset: Any, finding: Any | None = None
+) -> dict[str, Any] | None:
     return await explain_takeover_candidate(asset, finding)
 
 
@@ -792,6 +983,8 @@ def _fallback_asset_priority(asset: Any) -> dict[str, Any]:
 async def prioritize_assets(
     assets: list[Any],
     target_name: str = "",
+    *,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
     selected = list(assets[:MAX_BATCH_ASSETS])
     fallbacks = [_fallback_asset_priority(asset) for asset in selected]
@@ -815,7 +1008,11 @@ async def prioritize_assets(
             raise ValueError("asset priority response was not a JSON array")
         results: list[dict[str, Any]] = []
         for index, fallback in enumerate(fallbacks):
-            item = parsed[index] if index < len(parsed) and isinstance(parsed[index], dict) else {}
+            item = (
+                parsed[index]
+                if index < len(parsed) and isinstance(parsed[index], dict)
+                else {}
+            )
             score = item.get("priority_score", fallback["priority_score"])
             try:
                 score = int(score)
@@ -830,7 +1027,9 @@ async def prioritize_assets(
                     "asset": item.get("asset", fallback["asset"]),
                     "priority_score": max(0, min(100, score)),
                     "priority": priority,
-                    "reasoning": _text(item.get("reasoning", fallback["reasoning"]), 500),
+                    "reasoning": _text(
+                        item.get("reasoning", fallback["reasoning"]), 500
+                    ),
                     "suggested_action": _text(
                         item.get("suggested_action", fallback["suggested_action"]),
                         500,
@@ -839,6 +1038,8 @@ async def prioritize_assets(
             )
         return results
     except Exception as exc:
+        if strict:
+            raise
         log.warning(
             "ai_asset_prioritization_degraded",
             target_name=target_name,
@@ -898,7 +1099,9 @@ def _heuristic_asset_clusters(assets: list[Any]) -> list[dict[str, Any]]:
         tags = set(getattr(asset, "tags", []) or [])
         if getattr(asset, "is_takeover_candidate", False):
             groups["Takeover Candidates"].append(asset)
-        elif getattr(asset, "has_admin_panel", False) or tags.intersection({"admin", "login", "auth"}):
+        elif getattr(asset, "has_admin_panel", False) or tags.intersection(
+            {"admin", "login", "auth"}
+        ):
             groups["Admin and Login Surfaces"].append(asset)
         elif getattr(asset, "cloud_provider", "") or "cloud" in tags:
             groups["Cloud Assets"].append(asset)
@@ -923,8 +1126,12 @@ def _heuristic_asset_clusters(assets: list[Any]) -> list[dict[str, Any]]:
     return clusters
 
 
-async def generate_scan_summary(scan_stats: dict[str, Any]) -> str:
-    target_name = str(scan_stats.get("target_name") or scan_stats.get("target") or "target")
+async def generate_scan_summary(
+    scan_stats: dict[str, Any], *, strict: bool = False
+) -> str:
+    target_name = str(
+        scan_stats.get("target_name") or scan_stats.get("target") or "target"
+    )
     fallback = (
         f"## Summary\nScan complete for {target_name}. "
         f"{scan_stats.get('total_subdomains', scan_stats.get('total_assets', 0))} assets were observed, "
@@ -944,6 +1151,8 @@ async def generate_scan_summary(scan_stats: dict[str, Any]) -> str:
     try:
         return await _call_preferred(system, user, max_tokens=1400, temperature=0.2)
     except Exception as exc:
+        if strict:
+            raise
         log.warning(
             "ai_scan_summary_degraded",
             target_name=target_name,
@@ -953,7 +1162,9 @@ async def generate_scan_summary(scan_stats: dict[str, Any]) -> str:
         return fallback
 
 
-async def generate_full_report(target: Any, findings: list[Any], assets: list[Any]) -> str:
+async def generate_full_report(
+    target: Any, findings: list[Any], assets: list[Any]
+) -> str:
     system = (
         "You are a senior security researcher writing a professional attack surface assessment. "
         "Reference specific assets and findings. Use clean Markdown. Do not invent evidence."
@@ -1033,5 +1244,11 @@ def _plaintext_report(target: Any, findings: list[Any], assets: list[Any]) -> st
     else:
         lines.append("None")
 
-    lines.extend(["", "## Recommendations", "Review high-priority findings and verify evidence manually."])
+    lines.extend(
+        [
+            "",
+            "## Recommendations",
+            "Review high-priority findings and verify evidence manually.",
+        ]
+    )
     return "\n".join(lines)

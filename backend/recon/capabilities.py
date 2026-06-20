@@ -63,7 +63,10 @@ class CapabilityRegistry:
         ]
 
     def summary(self) -> dict[str, dict[str, Any]]:
-        return {name: capability.as_dict() for name, capability in self._capabilities.items()}
+        return {
+            name: capability.as_dict()
+            for name, capability in self._capabilities.items()
+        }
 
 
 registry = CapabilityRegistry()
@@ -147,7 +150,9 @@ def _check_source_static(source_name: str, reason: str) -> Capability:
     )
 
 
-def _check_source_from_binary(source_name: str, binary_capability: Capability) -> Capability:
+def _check_source_from_binary(
+    source_name: str, binary_capability: Capability
+) -> Capability:
     return Capability(
         name=f"source.{source_name}",
         available=binary_capability.available,
@@ -165,6 +170,24 @@ def _check_gemini_key(config: Settings) -> Capability:
 def _check_claude_key(config: Settings) -> Capability:
     anthropic_key = _env_value("ANTHROPIC_API_KEY", config.anthropic_api_key)
     return _check_api_key("ANTHROPIC_API_KEY", anthropic_key, "ai.claude")
+
+
+def _check_openai_compatible(config: Settings) -> Capability:
+    configured = bool(
+        _env_value("AI_API_KEY", config.ai_api_key)
+        and _env_value("AI_API_BASE", config.ai_api_base)
+        and _env_value("AI_MODEL_NAME", config.ai_model_name)
+    )
+    return Capability(
+        name="ai.openai_compatible",
+        available=configured,
+        reason=(
+            "OpenAI-compatible provider configured"
+            if configured
+            else "AI_API_KEY, AI_API_BASE, and AI_MODEL_NAME are required"
+        ),
+        optional=True,
+    )
 
 
 def _check_vertex_iam(config: Settings) -> Capability:
@@ -221,6 +244,9 @@ def _check_vertex_iam(config: Settings) -> Capability:
 def _ai_config_snapshot(config: Settings) -> dict[str, Any]:
     gemini_key = _env_value("GEMINI_API_KEY", config.gemini_api_key)
     anthropic_key = _env_value("ANTHROPIC_API_KEY", config.anthropic_api_key)
+    openai_key = _env_value("AI_API_KEY", config.ai_api_key)
+    openai_base = _env_value("AI_API_BASE", config.ai_api_base)
+    openai_model = _env_value("AI_MODEL_NAME", config.ai_model_name)
     use_vertex = env_flag("USE_VERTEX_IAM", False)
     project_id = _env_value("GCP_PROJECT_ID")
     location = _env_value("GCP_LOCATION", "us-central1") or "us-central1"
@@ -229,6 +255,9 @@ def _ai_config_snapshot(config: Settings) -> dict[str, Any]:
     return {
         "gemini_api_key_configured": bool(gemini_key),
         "anthropic_api_key_configured": bool(anthropic_key),
+        "openai_compatible_configured": bool(
+            openai_key and openai_base and openai_model
+        ),
         "use_vertex_iam": use_vertex,
         "gcp_project_id_configured": bool(project_id),
         "gcp_location": location,
@@ -245,7 +274,9 @@ def build_registry(config: Settings = settings) -> CapabilityRegistry:
     fresh.register(_check_python_package("fastapi", "package.fastapi"))
     fresh.register(_check_python_package("sqlalchemy", "package.sqlalchemy"))
     fresh.register(_check_python_package("asyncpg", "package.asyncpg"))
-    fresh.register(_check_python_package("pydantic_settings", "package.pydantic_settings"))
+    fresh.register(
+        _check_python_package("pydantic_settings", "package.pydantic_settings")
+    )
     fresh.register(_check_python_package("structlog", "package.structlog"))
     fresh.register(
         Capability(
@@ -261,7 +292,9 @@ def build_registry(config: Settings = settings) -> CapabilityRegistry:
         Capability(
             name="config.redis_url",
             available=bool(config.redis_url.strip()),
-            reason="REDIS_URL configured" if config.redis_url.strip() else "REDIS_URL missing",
+            reason="REDIS_URL configured"
+            if config.redis_url.strip()
+            else "REDIS_URL missing",
             optional=True,
         )
     )
@@ -274,16 +307,24 @@ def build_registry(config: Settings = settings) -> CapabilityRegistry:
         fresh.register(capability)
 
     if "subfinder" in binary_capabilities:
-        fresh.register(_check_source_from_binary("subfinder", binary_capabilities["subfinder"]))
+        fresh.register(
+            _check_source_from_binary("subfinder", binary_capabilities["subfinder"])
+        )
     if "assetfinder" in binary_capabilities:
-        fresh.register(_check_source_from_binary("assetfinder", binary_capabilities["assetfinder"]))
+        fresh.register(
+            _check_source_from_binary("assetfinder", binary_capabilities["assetfinder"])
+        )
     fresh.register(_check_source_static("crtsh", "public CT source"))
     fresh.register(_check_source_static("wayback", "public archive source"))
 
     fresh.register(_check_api_key("GITHUB_TOKEN", config.github_token, "source.github"))
-    fresh.register(_check_api_key("CHAOS_API_KEY", config.chaos_api_key, "source.chaos"))
     fresh.register(
-        _check_api_key("VIRUSTOTAL_API_KEY", config.virustotal_api_key, "source.virustotal")
+        _check_api_key("CHAOS_API_KEY", config.chaos_api_key, "source.chaos")
+    )
+    fresh.register(
+        _check_api_key(
+            "VIRUSTOTAL_API_KEY", config.virustotal_api_key, "source.virustotal"
+        )
     )
     fresh.register(
         _check_api_key(
@@ -292,16 +333,22 @@ def build_registry(config: Settings = settings) -> CapabilityRegistry:
             "source.securitytrails",
         )
     )
-    fresh.register(_check_api_key("CENSYS_API_ID", config.censys_api_id, "source.censys"))
-    fresh.register(_check_api_key("URLSCAN_API_KEY", config.urlscan_api_key, "source.urlscan"))
+    fresh.register(
+        _check_api_key("CENSYS_API_ID", config.censys_api_id, "source.censys")
+    )
+    fresh.register(
+        _check_api_key("URLSCAN_API_KEY", config.urlscan_api_key, "source.urlscan")
+    )
     fresh.register(_check_api_key("SHODAN_KEY", config.shodan_key, "source.shodan"))
     gemini_capability = _check_gemini_key(config)
     claude_capability = _check_claude_key(config)
     vertex_capability = _check_vertex_iam(config)
+    openai_capability = _check_openai_compatible(config)
 
     fresh.register(gemini_capability)
     fresh.register(claude_capability)
     fresh.register(vertex_capability)
+    fresh.register(openai_capability)
 
     ai_providers = [
         name
@@ -309,6 +356,7 @@ def build_registry(config: Settings = settings) -> CapabilityRegistry:
             ("gemini", gemini_capability),
             ("claude", claude_capability),
             ("vertex_iam", vertex_capability),
+            ("openai_compatible", openai_capability),
         )
         if capability.available
     ]
@@ -352,9 +400,7 @@ def _summarize_checks(checks: Iterable[DoctorCheck]) -> dict[str, int]:
 
 
 def _human_lines(checks: Iterable[DoctorCheck]) -> list[str]:
-    return [
-        f"{check.status} | {check.name} | {check.reason}" for check in checks
-    ]
+    return [f"{check.status} | {check.name} | {check.reason}" for check in checks]
 
 
 def _ensure_directory(path: Path) -> tuple[bool, str]:
@@ -496,6 +542,7 @@ async def doctor_report(config: Settings = settings) -> dict[str, Any]:
         ai_available = (
             ai_snapshot["gemini_api_key_configured"]
             or ai_snapshot["anthropic_api_key_configured"]
+            or ai_snapshot["openai_compatible_configured"]
             or (
                 ai_snapshot["use_vertex_iam"]
                 and ai_snapshot["gcp_project_id_configured"]
@@ -545,9 +592,10 @@ async def doctor_report(config: Settings = settings) -> dict[str, Any]:
                     detail=vertex_detail,
                 )
             )
-        elif not ai_snapshot["adc_present"] and not ai_snapshot[
-            "google_application_credentials_set"
-        ]:
+        elif (
+            not ai_snapshot["adc_present"]
+            and not ai_snapshot["google_application_credentials_set"]
+        ):
             checks.append(
                 DoctorCheck(
                     name="ai.vertex_iam",

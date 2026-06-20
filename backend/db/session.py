@@ -2,6 +2,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import structlog
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -52,17 +54,26 @@ async def check_database() -> tuple[bool, str]:
             await conn.execute(text("SELECT 1"))
         return True, "database reachable"
     except Exception as exc:
-        log.warning("database_check_failed", error=str(exc), error_type=type(exc).__name__)
+        log.warning(
+            "database_check_failed", error=str(exc), error_type=type(exc).__name__
+        )
         return False, f"{type(exc).__name__}: {exc}"
 
 
 async def init_db() -> tuple[bool, str]:
     try:
-        from db import models  # noqa: F401
-
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        return True, "database schema ready"
+        config = Config("alembic.ini")
+        expected_revision = ScriptDirectory.from_config(config).get_current_head()
+        async with engine.connect() as conn:
+            current_revision = await conn.scalar(
+                text("SELECT version_num FROM alembic_version LIMIT 1")
+            )
+        if current_revision != expected_revision:
+            return (
+                False,
+                f"database revision {current_revision!r}; expected {expected_revision!r}",
+            )
+        return True, f"database schema at Alembic revision {current_revision}"
     except Exception as exc:
         log.error("database_init_failed", error=str(exc), error_type=type(exc).__name__)
         return False, f"{type(exc).__name__}: {exc}"
